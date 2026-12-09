@@ -1,0 +1,18 @@
+# Locally generated structures and temporary model inputs
+data/features/Structures/
+data/features/tmp_HA/
+*.pdb
+*.tensor
+*.pt
+*.pth
+
+# Experiment artifacts
+outputs/
+logs/
+*.log
+
+# Python/editor artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store

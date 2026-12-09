@@ -1,6 +1,6 @@
 # Vir3D
 ## description
-![Vir3D](figs/overview.jpg) 
+![Vir3D](figs/overview.png) 
 
 ## Getting Started
 ### dependencies
@@ -21,23 +21,13 @@ cd Vir3D
 
 #### Step 2: Predict protein structures using ESMFold.
 ```bash
-python -m data.generate_features
+export VIR3D_DATASET_DIR=data/raw/demo
+python -m data.generate_features --config H3N2-cv.yaml
 ```
-You can customize the execution by modifying `configs/default.yaml`.
-* **Change subtypes**: Change the subtype of Influenza A viruses (e.g., H3N2 or H5N1).
-    ```yaml
-    experiment:
-      subtype: H3N2  # Options: [H3N2, H5N1]
-    ```
-* **Custom data paths**: Specify your own datasets or set to `null` to use default files.
-    ```yaml
-    experiment:
-      HA_path: null  # Path to HA1 sequences (.csv)
-      HI_path: null  # Path to HI assay data (.csv)
-    ```
 
 #### Step 3: Run Vir3D.
 ```bash
-python main.py
+export VIR3D_DATASET_DIR=data/raw/demo
+python main.py --config H3N2-cv.yaml
 ```
 

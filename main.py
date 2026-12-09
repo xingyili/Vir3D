@@ -2,6 +2,7 @@ from utils.utils import Seed_everything, get_args, get_seq_len
 from data.data_utils import get_cv_dataloader, get_backtest_dataloader
 from models.Regression.model import Regression
 from train_and_eval.training_strategies import cross_validation, backtest
+import argparse
 
 def main(args_file):
     # 加载参数
@@ -26,5 +27,10 @@ def main(args_file):
         backtest(args, model_class=model_class)
 
 if __name__ == '__main__':
-    args_file = 'default.yaml'
-    main(args_file)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        '--config',
+        default='H3N2-cv.yaml',
+        help='配置文件名，位于 configs/ 目录下',
+    )
+    main(parser.parse_args().config)

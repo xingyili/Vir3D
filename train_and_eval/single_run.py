@@ -24,20 +24,8 @@ from torch.optim.lr_scheduler import MultiStepLR
 from torch_geometric.explain import GNNExplainer, Explainer, ModelConfig, ExplainerConfig
 
 from utils.metrics import get_classify_metrics, get_regression_metrics
+from utils.utils import save_config_snapshot
 
-
-class QuantileLoss(nn.Module):
-    def __init__(self, quantile: float):
-        super().__init__()
-        self.quantile = quantile
-
-    def forward(self, preds, target):
-        errors = target - preds
-        loss = torch.max(
-            (self.quantile - 1) * errors,
-            self.quantile * errors
-        )
-        return torch.mean(loss)
 
 def train_single(args, train_loader, valid_loader, model_class = None, split_method = None, fold = 0, cv = 0, time_range = 'full', scale = 1.0):
     # args
@@ -67,15 +55,10 @@ def train_single(args, train_loader, valid_loader, model_class = None, split_met
     best_acc = 0
     best_val_preds = None
     best_val_labels = None
-    if subtype == 'H5N1' and args.downstream['strategy'] == 'backtest':
-        quantile = 0.9999 # 0.9999
-        print(f'用的分位数损失函数, quantile = {quantile}')
-        loss_function = QuantileLoss(quantile = quantile) # H5-backtest，写论文的时候这块写成是两个损失函数的加权和作为最终的损失函数
-    else:
-        loss_function = nn.HuberLoss(delta=loss_delta)
+    loss_function = nn.HuberLoss(delta=loss_delta)
+    # loss_function = nn.HuberLoss(delta=loss_delta)
     optimizer = AdamW(model.parameters(), lr = lr) 
 
-    # TODO：这里设置milestones的两个epoch不小心设置成一样了，后面注意
     scheduler = MultiStepLR(optimizer, milestones=milestones, gamma=lr_decay_rate)
     train_losss, train_accs, train_aucs, val_losss, val_accs, val_aucs = [], [], [], [], [], []
 
@@ -166,15 +149,18 @@ def train_single(args, train_loader, valid_loader, model_class = None, split_met
             best_val_preds = y_pred_valid
             print("Model Saved!")   
 
-
     # save model
     current_dir = os.path.dirname(os.path.abspath(__file__))
+    output_tag = args.experiment.get('output_tag')
     save_folder = os.path.join(current_dir, '..', 'outputs', 'models', split_method, subtype, time_range)
+    if output_tag:
+        save_folder = os.path.join(save_folder, output_tag)
     os.makedirs(save_folder, exist_ok=True)
-    torch.save(best_model.state_dict(), f"{save_folder}/model_cv{cv}_fold{fold}.pth") 
-    
-    
-    return best_model, best_val_acc   
+    save_config_snapshot(args, save_folder)
+    checkpoint_name = f"checkpoint_cv{cv}_fold{fold}.pth"
+    torch.save(best_model.state_dict(), os.path.join(save_folder, checkpoint_name))
+       
+    return best_model, best_val_acc
 
 def test_single(test_loader, best_model, device, args, best_threshold = 2.0, metrics = True, mask_1 = None, mask_2 = None, return_attention_weight = True):
     custom_mean = args.training['optimizer']['custom_mean']
@@ -222,4 +208,3 @@ def test_single(test_loader, best_model, device, args, best_threshold = 2.0, met
         acc, auc, auprc, f1score, mcc, rec, precision = get_classify_metrics(y_pred_test, y_true_test, pred_thres=best_threshold, truth_thres=2.0)
 
         return acc, auc, auprc, f1score, mcc, rec, precision, mse, rmse, mae, r2
-            

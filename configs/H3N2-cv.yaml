@@ -1,0 +1,73 @@
+# config.yaml
+
+# --------------------------
+# 实验基础配置
+# --------------------------
+experiment: 
+  subtype: H3N2               # This release supports H3N2 HA1 (304 aa after trim20_4).
+  seed: 42                    # 随机种子
+  gpu: 1                     # 指定 GPU（如 "cuda:0"），null 表示自动选择或使用 CPU
+  output_tag: vir3d_cv            # 实验输出子目录；并行比较时设为唯一名称
+
+# --------------------------
+# 数据配置
+# --------------------------
+data:
+  h3n2_time_range: full       # H3N2 数据时间段: [full, 68-03, 03-24]
+
+# --------------------------
+# 模型架构配置
+# --------------------------
+model:
+  # 输入维度
+  input:
+    prot_trans_dim: 1024      # 蛋白质序列特征维度（ProtTrans）
+    geo_dim: 184              # 几何特征维度
+  
+  # 特征融合与图网络
+  fusion_embed_dim: 32       # 特征融合后的嵌入维度
+  edge_input_dim: 450         # 边特征输入维度
+  hidden_dim: 32             # 隐藏层维度
+  layers: 2                   # GNN 层数
+  
+  # 正则化与增强
+  dropout: 0.1                # Dropout 比例 [0-1]
+  augment_eps: 0.1            # 节点特征增强扰动比例 [0-1]
+  loss_delta: 6.5             # HuberLoss的delta参数
+  radius: 8                  # Creates a graph structure based on radius neighborhoods
+  scale: 1.0                  # h_message scale
+# --------------------------
+# 训练超参数和策略
+# --------------------------
+training:
+  optimizer:
+    lr: 1e-3                  # 初始学习率
+    lr_decay_rate: 0.1      # 学习率衰减比例
+    milestones: [80, 100, 120]
+    custom_mean: 0           # 尺度缩放的均值
+    custom_std: 1            # 尺度缩放的标准差  
+  max_epoch: 120             # 回测最大训练轮次
+  batch_size:
+    cross_val: 128            # 交叉验证批次大小
+    backtest: 256             # 回测批次大小
+  strategy: cross_val            # 五折Antigen-level交叉验证
+
+# --------------------------
+# 验证与测试配置
+# --------------------------
+validation:
+  folds: 5                    # 交叉验证折数（K-fold）
+  cvs: 5                      # 实验重复次数（统计稳定性）
+  
+  # 回测时间窗口（单位：年）
+  backtest_window:
+    train: 42                 # 训练窗口长度
+    val: 1                    # 验证窗口长度
+    test: 1                   # 测试窗口长度
+
+# --------------------------
+# 系统与资源
+# --------------------------
+system:
+  num_workers: 16              # 数据加载子进程数（0 表示主进程加载）
+

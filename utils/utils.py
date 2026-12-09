@@ -35,6 +35,14 @@ def get_args(file_name = 'default.yaml'):
     args = Namespace(**yaml_config)
     return args
 
+def save_config_snapshot(args, output_dir):
+    """Save the original experiment settings beside an experiment's outputs."""
+    os.makedirs(output_dir, exist_ok=True)
+    config_keys = ('experiment', 'data', 'model', 'training', 'validation', 'system', 'downstream')
+    config = {key: getattr(args, key) for key in config_keys if hasattr(args, key)}
+    with open(os.path.join(output_dir, 'config.yaml'), 'w', encoding='utf-8') as f:
+        yaml.safe_dump(config, f, sort_keys=False, allow_unicode=True)
+
 def Seed_everything(seed=42):
     """
     define the random Seed
@@ -49,6 +57,7 @@ def Seed_everything(seed=42):
     torch.backends.cudnn.deterministic = True
     
 def get_important_sites(subtype):
+    # print(subtype)
 
     # 1.受体结合位点
     # 基于H3的受体结合位点
@@ -56,16 +65,6 @@ def get_important_sites(subtype):
     helix_190 = np.array(range(189, 198))
     loop_220 = np.array(range(220, 228))
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    if subtype == 'H5N1':
-        reflect_path = os.path.join(current_dir, '..', 'data', 'raw', 'node_reflect', 'H3N2_H5.csv')
-    elif subtype == 'H1N1':
-        reflect_path = os.path.join(current_dir, '..', 'data', 'raw', 'node_reflect', 'H3N2_H1.csv')
-    else:
-        reflect_path = None
-    if reflect_path:
-        loop_130 = renew_important_sites(loop_130, subtype, reflect_path)
-        helix_190 = renew_important_sites(helix_190, subtype, reflect_path)
-        loop_220 = renew_important_sites(loop_220, subtype, reflect_path)
 
     # 2. 五个抗原表位
     antigenic_epitopes_one = np.array(range(121, 146)) # A
@@ -73,24 +72,10 @@ def get_important_sites(subtype):
     antigenic_epitopes_three = np.array(list(range(61, 65)) + list(range(77, 94)) + list(range(259, 265))) # E
     antigenic_epitopes_four = np.array(list(range(272, 280)) + list(range(43, 54))) # C
     antigenic_epitopes_five = np.array(range(200, 219)) # D
-    if subtype == 'H5N1' or subtype == 'H1N1':
-        antigenic_epitopes_one = renew_important_sites(antigenic_epitopes_one, subtype, reflect_path)
-        antigenic_epitopes_two = renew_important_sites(antigenic_epitopes_two, subtype, reflect_path)
-        antigenic_epitopes_three = renew_important_sites(antigenic_epitopes_three, subtype, reflect_path)
-        antigenic_epitopes_four = renew_important_sites(antigenic_epitopes_four, subtype, reflect_path)
-        antigenic_epitopes_five = renew_important_sites(antigenic_epitopes_five, subtype, reflect_path)
-    if subtype == 'H1N1':
-        antigenic_epitopes_two = np.concatenate((antigenic_epitopes_two, np.arange(157,170)))
 
-    # 3. 孔老师给的重要位点
-    if subtype == 'H5N1':
-        im_site = np.array([118, 122, 124, 125, 126, 128, 137, 139, 140, 150, 151, 152, 153, 154, 155, 184, 188])
-    elif subtype == 'H1N1':
-        im_site = np.array([126, 140, 152, 153, 154, 155])
-    elif subtype == 'H3N2':
+    # 3. 重要位点
+    if subtype == 'H3N2':
         im_site = np.array([144, 154, 155, 157, 158, 188, 192])
-    else:
-        im_site = np.array([])
 
     sites = {
         # 'im_site': (im_site, site_categories['im_sites']),
@@ -121,80 +106,75 @@ def get_important_sites(subtype):
     sorted_sites = sorted(site_to_label.items())
     unique_sites = np.array([s for s, _ in sorted_sites], dtype=int)
     site_labels = np.array([label for _, label in sorted_sites], dtype=int)
+    if subtype == 'H3N2':
+        retained = (unique_sites >= 20) & (unique_sites < 324)
+        unique_sites = unique_sites[retained] - 20
+        site_labels = site_labels[retained]
 
     return unique_sites, site_labels
 
-# according subtype and node_reflect_file to reflect nodes
-def renew_important_sites(old_important_epitopes_np, subtype, node_reflect_file):
-    node_reflect = pd.read_csv(node_reflect_file, dtype=str)
-    h3_col = 'H3N2'
-    subtype_col = subtype
+# get important sites list
+def get_important_sites_with_multilabel(subtype):
+    # print(subtype)
 
-    # H3→H1/5正常映射字典（排除∆）
-    h3_to_hx = {
-        int(row[h3_col])-1: int(row[subtype_col].split('.')[0])-1
-        for _, row in node_reflect.iterrows()
-        if isinstance(row[h3_col], str) and row[h3_col].isdigit()
-        and pd.notna(row[subtype_col])
-        and str(row[subtype_col]).replace('.', '').isdigit()
+    # 1.受体结合位点
+    # 基于H3的受体结合位点
+    loop_130 = np.array(range(133, 138))
+    helix_190 = np.array(range(189, 198))
+    loop_220 = np.array(range(220, 228))
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    
+
+    # 2. 五个抗原表位
+    antigenic_epitopes_one = np.array(range(121, 146)) # A
+    antigenic_epitopes_two = np.array(list(range(150, 160)) + list(range(185, 198))) # B
+    antigenic_epitopes_three = np.array(list(range(61, 65)) + list(range(77, 94)) + list(range(259, 265))) # E
+    antigenic_epitopes_four = np.array(list(range(272, 280)) + list(range(43, 54))) # C
+    antigenic_epitopes_five = np.array(range(200, 219)) # D
+
+    # 3. 重要位点
+    if subtype == 'H3N2':
+        im_site = np.array([144, 154, 155, 157, 158, 188, 192])
+    sites = {
+        # 'im_site': (im_site, site_categories['im_sites']),
+        'antigenic_epitopes_one': (antigenic_epitopes_one, site_categories['epitopes_A']),
+        'antigenic_epitopes_two': (antigenic_epitopes_two, site_categories['epitopes_B']),
+        'antigenic_epitopes_three': (antigenic_epitopes_three, site_categories['epitopes_E']),
+        'antigenic_epitopes_four': (antigenic_epitopes_four, site_categories['epitopes_C']),
+        'antigenic_epitopes_five': (antigenic_epitopes_five, site_categories['epitopes_D']),
+        'loop_130': (loop_130, site_categories['loop_130']),
+        'helix_190': (helix_190, site_categories['helix_190']),
+        'loop_220': (loop_220, site_categories['loop_220']),
     }
 
-    # 获取当前H3区间映射到H1/5上的所有值
-    mapped = [h3_to_hx.get(i) for i in old_important_epitopes_np]
-    mapped = [i for i in mapped if i is not None]
-    mapped_set = set(mapped)
-    # 查找∆行中是否有H1/5值落入这个H1/5映射范围内
-    delta_rows = node_reflect[node_reflect[h3_col] == '∆']
-    delta_hx_values = set(
-        int(row[subtype_col].split('.')[0])-1
-        for _, row in delta_rows.iterrows()
-        if pd.notna(row[subtype_col]) and str(row[subtype_col]).replace('.', '').isdigit()
-    )
+    from collections import defaultdict
+    site_to_labels = defaultdict(set)
+    for site_name, (site_array, label) in sites.items():
+        for s in site_array:
+            site_to_labels[int(s)].add(label)
 
-    # ∆映射中是否有H1/5值落在当前连续H3映射值之间    
-    if mapped:
-        full_set = mapped_set | delta_hx_values
-        sorted_vals = sorted(full_set)
-        delta_in_range = set()
-
-        start = sorted_vals[0]
-        prev = sorted_vals[0]
-
-        for val in sorted_vals[1:] + [None]:
-            if val is None or val != prev + 1:
-                # 当前连续区间：[start, prev]
-                current_range = set(range(start, prev + 1))
-                # 条件1：两头必须在 mapped 中
-                if start in mapped and prev in mapped:
-                    # 条件2：中间有 delta 值就加入
-                    delta_inside = current_range & delta_hx_values
-                    if delta_inside:
-                        delta_in_range.update(delta_inside)
-                if val is not None:
-                    start = val
-            prev = val
-    else:
-        delta_in_range = set()
-        
-    # 合并正常映射值和∆中匹配的值
-    final_sites = sorted(mapped_set.union(delta_in_range))
-
-    return np.array(final_sites, dtype=int)
+    if subtype == 'H3N2':
+        site_to_labels = {site - 20: labels for site, labels in site_to_labels.items()
+                          if 20 <= site < 324}
+    return site_to_labels
 
 def get_seq_len(subtype):
     if subtype == 'H3N2':
-        return 328
-    elif subtype == 'H5N1':
-        return 317
-    else:
-        return 328
+        return 304
 
 def get_gly_sites(seq_feature):
     seq = np.array(seq_feature)
+    # 在真实残基序列上检测，再映射回对齐序列的位置。
+    residue_positions = np.flatnonzero(seq != letter_to_num['-'])
+    seq = seq[residue_positions]
     # 构造 3-mers: N-X-S/T
     aa1 = seq[:-2]
     aa2 = seq[1:-1]
     aa3 = seq[2:]
 
     cond = (aa1 == N_token) & (aa2 != P_token) & np.isin(aa3, [S_token, T_token])
-    return np.where(cond)[0]
+    return residue_positions[np.flatnonzero(cond)]
+
+def h3_original_to_trimmed_positions(positions):
+    """将原始 H3 的 1-based 位点映射到裁剪后的 1-based 位点。"""
+    return [int(position) - 20 for position in positions if 20 < int(position) <= 324]

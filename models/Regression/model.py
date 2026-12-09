@@ -5,7 +5,6 @@ from torch_scatter import scatter_mean
 from torch_geometric.nn import TransformerConv
 import pickle
 from models.feature_extractor.get_geo_feature import get_geo_feat
-from models.Regression.compute_node_importance import compute_node_importance_per_graph_sum
 
 class EdgeMLP(nn.Module):
     """
@@ -64,13 +63,9 @@ class GNNLayer(nn.Module):
         self.edge_update = EdgeMLP(num_hidden, dropout)
         self.context = Context(num_hidden)
 
-    def forward(self, h_V, edge_index, h_E, batch_id, is_important = None, scale = 1.0, return_attention_weight = True):
+    def forward(self, h_V, edge_index, h_E, batch_id, is_important = None, scale = 1.0, return_attention_weight = False):
         dh, attn_weights = self.attention(h_V, edge_index, h_E, return_attention_weights = return_attention_weight)
         mean_attn = torch.mean(attn_weights[1], dim=-1)
-        if  return_attention_weight:    
-            per_node_importance = compute_node_importance_per_graph_sum(h_V, edge_index, mean_attn, batch_id)
-        else:
-            per_node_importance = None
         h_V = self.norm[0](h_V + self.dropout(dh))
         # Position-wise feedforward
         dh = self.PositionWiseFeedForward(h_V)
@@ -82,7 +77,7 @@ class GNNLayer(nn.Module):
         # context node update
         h_V = self.context(h_V, batch_id)
 
-        return h_V, h_E, per_node_importance
+        return h_V, h_E, None
 
 class Graph_encoder(nn.Module):
     """
@@ -118,70 +113,28 @@ class Graph_encoder(nn.Module):
         h_V = self.W_v(self.norm_nodes(self.node_embedding(h_V)))
         h_E = self.W_e(self.norm_edges(self.edge_embedding(h_E)))
 
-        # 用最后一层的重要性
         for layer in self.layers:
-            h_V, h_E, per_node_importance = layer(h_V, edge_index, h_E, batch_id, is_important, scale, return_attention_weight = return_attention_weight)
-            # 重要位点和非重要位点加上不同的可学习embedding
-            if important_site_labels != None:
-                important_marker = self.important_embedding(important_site_labels)
-                h_V = h_V + important_marker
+            h_V, h_E, _ = layer(h_V, edge_index, h_E, batch_id, is_important, scale, return_attention_weight = return_attention_weight)
         
-        return h_V, per_node_importance
-
-def get_important_label_and_mask(batch_id, important_sites, important_labels, default_label=0):
-    num_nodes = batch_id.shape[0]
-    device = batch_id.device
-
-    # 全部初始化为 default_label（默认0）
-    important_labels_tensor = torch.full((num_nodes,), default_label, dtype=torch.long, device=device)
-
-    if important_sites is None or important_labels is None:
-        return important_labels_tensor, important_labels_tensor.bool()
-
-    # === 向量化偏移量计算 ===
-    num_nodes_per_graph = torch.bincount(batch_id)
-    offsets = torch.cat([
-        torch.tensor([0], device=device),
-        num_nodes_per_graph.cumsum(dim=0)[:-1]
-    ])  # [num_graphs]
-
-    # === 拼接所有图的 site 索引 和 label ===
-    site_tensor = torch.cat([torch.as_tensor(s, device=device) for s in important_sites])
-    label_tensor = torch.cat([torch.as_tensor(l, device=device) for l in important_labels])
-    graph_idx = torch.cat([torch.full((len(s),), i, device=device, dtype=torch.long)
-                           for i, s in enumerate(important_sites)])
-
-    # === 计算全局节点索引 ===
-    global_idx = site_tensor + offsets[graph_idx]  # [M]
-
-    # === 向 important_labels_tensor 中赋值 ===
-    important_labels_tensor[global_idx] = label_tensor
-
-    # === 生成布尔掩码 ===
-    is_important_tensor = important_labels_tensor != default_label
-
-    return important_labels_tensor, is_important_tensor
+        return h_V, None
 
 # geometric graph learning 
 class Geometric_GL(nn.Module):
     '''
     const
     '''
-    def __init__(self, node_input_prot_dim, node_input_geo_dim, fusion_embed_dim, node_num, edge_input_dim, hidden_dim, num_layers, dropout, augment_eps, output_dim = 1, use_sites_encoding = True):
+    def __init__(self, node_input_prot_dim, node_input_geo_dim, fusion_embed_dim, node_num, edge_input_dim, hidden_dim, num_layers, dropout, augment_eps, output_dim = 1, use_sites_encoding = False):
         super(Geometric_GL, self).__init__()
         self.augment_eps = augment_eps # Data Enhancement Parameters
         self.fusion_embed_dim = fusion_embed_dim
         self.seq_len = node_num
         self.use_site_encoding = use_sites_encoding
 
-        # Embedded both sequence (protTrans) and geometric features before fusion
         self.geo_embedding = nn.Linear(node_input_geo_dim, fusion_embed_dim, bias=True)
         self.important_embedding = nn.Embedding(11, hidden_dim)
-        # define the encoder layer
         self.Graph_encoder = Graph_encoder(node_in_dim=fusion_embed_dim, edge_in_dim=edge_input_dim, hidden_dim=hidden_dim, seq_in=False, num_layers=num_layers, drop_rate=dropout) # seq_in=False indicates that sequence embedding is not enabled and that sequence embedding may be uniquely hot coded
-        # self.sparsemoe = SparseMoE(hidden_dim, 4, 3)
-        self.mlp = nn.Linear(hidden_dim, output_dim, bias=True)
-        self.reduce_to_64 = nn.Linear(self.seq_len, 64) 
+        self.site_importance = nn.Linear(hidden_dim, 1, bias=False)
+        self.protein_projection = nn.Linear(hidden_dim, 64)
 
     # 只使用结构且全序列，把序列特征删掉了
     def forward(self, edge_index, return_attention_weight=True, **kwargs):
@@ -190,7 +143,7 @@ class Geometric_GL(nn.Module):
         batch_id = kwargs.get('batch_id', None)
         important_sites = kwargs.get('important_sites', 'None')
         scale = kwargs.get('scale', 'None')
-        important_site_labels = kwargs.get('important_site_labels', 'None')
+        important_site_labels = None
         mask = kwargs.get('mask', 'None')
 
         # Data augmentation
@@ -204,29 +157,34 @@ class Geometric_GL(nn.Module):
         # mask node
         background = h_V_geo.mean(dim=0, keepdim=True)
         if mask is not None:
-            mask_indices = torch.arange(0, int(h_V_geo.shape[0]/self.seq_len), device=h_V_geo.device) * 317 + mask
+            mask_indices = torch.arange(0, int(h_V_geo.shape[0]/self.seq_len), device=h_V_geo.device) * (304 if self.seq_len == 304 else 317) + mask
             h_V_geo[mask_indices] = background 
         h_V_geo = self.geo_embedding(h_V_geo)
 
-        important_site_labels, is_important = get_important_label_and_mask(batch_id, important_sites, important_site_labels)
-        h_V_geo, per_node_importance = self.Graph_encoder(h_V_geo, edge_index, h_E, seq, batch_id, is_important, scale, return_attention_weight = return_attention_weight) # [num_residue, hidden_dim]
-        # 重要位点和非重要位点加上不同的可学习embedding
-        if self.use_site_encoding:
-            important_marker = self.important_embedding(important_site_labels)
-            h_V_geo = h_V_geo + important_marker
+        important_site_labels, is_important = None, None
+        h_V_geo, _ = self.Graph_encoder(h_V_geo, edge_index, h_E, seq, batch_id, is_important, scale, return_attention_weight = return_attention_weight) # [num_residue, hidden_dim]
 
         # mask node
         background = h_V_geo.mean(dim=0, keepdim=True)
         if mask is not None:
-            mask_indices = torch.arange(0, int(h_V_geo.shape[0]/self.seq_len), device=h_V_geo.device) * 317 + mask
+            mask_indices = torch.arange(0, int(h_V_geo.shape[0]/self.seq_len), device=h_V_geo.device) * (304 if self.seq_len == 304 else 317) + mask
             h_V_geo[mask_indices] = background
             
-        # 原本的序列图转向量方法
-        h_V_geo = self.mlp(h_V_geo) # [batchsize*num_residue, hidden_dim]
-        h_V_geo = h_V_geo.reshape(-1, self.seq_len) # [batchsize, num_residue]
-        h_V_geo = self.reduce_to_64(h_V_geo) # [batchsize, 64]
+        # Learn a normalized importance weight for every residue, then pool
+        # residue embeddings into one protein embedding.
+        residue_scores = self.site_importance(h_V_geo).squeeze(-1)
+        residue_scores = residue_scores.reshape(-1, self.seq_len)
+        residue_weights = torch.softmax(residue_scores, dim=1)
+        h_V_geo = h_V_geo.reshape(-1, self.seq_len, h_V_geo.shape[-1])
+        protein_embedding = torch.sum(h_V_geo * residue_weights.unsqueeze(-1), dim=1)
+        protein_embedding = self.protein_projection(protein_embedding)
 
-        return h_V_geo, per_node_importance
+        if return_attention_weight:
+            per_node_importance = residue_weights.mean(dim=0)
+        else:
+            per_node_importance = None
+
+        return protein_embedding, per_node_importance
 
 class Regression(nn.Module):
     def __init__(self, node_num, node_input_prot_dim, node_input_geo_dim, fusion_embed_dim, edge_input_dim, hidden_dim, num_layers, dropout, augment_eps, scale = 1.0):
@@ -239,8 +197,8 @@ class Regression(nn.Module):
         self.fc2 = nn.Linear(hidden_dim, 1, bias=True)
         self.bn1 = nn.BatchNorm1d(hidden_dim)
         self.relu = nn.ReLU()
+        # Modified by zhouchunyan for model 7: 2025-03-26-16:53:46
         self.cross_attn = nn.TransformerEncoderLayer(d_model=self.d_num, nhead=16)
-        # self.cross_attn = nn.MultiheadAttention(embed_dim=self.d_num, num_heads=16, batch_first=True)
 
         # Initialization
         for p in self.parameters():
@@ -248,19 +206,17 @@ class Regression(nn.Module):
                 nn.init.xavier_uniform_(p) # Xavier uniform initialization of parameters (i.e., weights) with dimensions greater than 1
     
     def forward(self, virus1, virus2, mask_1 = None, mask_2 = None, return_attention_weight = True):
-        # 只使用结构且全序列，把序列特征删掉了
         virus1_encoding, virus1_per_node_importance = self.single_virus_encoder(edge_index = virus1.edge_index, X = virus1.X, seq = virus1.seq, batch_id = virus1.batch, important_sites = virus1.important_sites, important_site_labels = virus1.important_site_labels, scale = self.scale, mask = mask_1, return_attention_weight = return_attention_weight)
         virus2_encoding, virus2_per_node_importance = self.single_virus_encoder(edge_index = virus2.edge_index, X = virus2.X, seq = virus2.seq, batch_id = virus2.batch, important_sites = virus2.important_sites, important_site_labels = virus2.important_site_labels, scale = self.scale, mask = mask_2, return_attention_weight = return_attention_weight)
 
-        # 注意力
+        # 自注意力
         combined = self.cross_attn(torch.stack([virus1_encoding, virus2_encoding]))
         combined_features = combined[1] - combined[0]
 
         x = self.bn1(self.relu(self.fc1(combined_features)))
         x = self.fc2(x)
-        
+
         output = x
-        # output = self.leakyrelu(output)
         if return_attention_weight:
             return output, virus1_per_node_importance, virus2_per_node_importance
         else:

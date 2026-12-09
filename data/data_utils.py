@@ -1,34 +1,22 @@
-import random
-import pandas as pd
-import numpy as np
-from sklearn.model_selection import KFold
-from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, TensorDataset
-import torch
-import re
+import csv
+import json
 import os
+import re
+from collections import Counter, defaultdict
+from datetime import date
+
+import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import torch
 import torch.utils.data as data
-import torch.nn.functional as F
 import torch_geometric
-import re
-from torch.utils.data import DataLoader, TensorDataset
-from sklearn.model_selection import KFold
-from sklearn.model_selection import train_test_split
-import sys
-import os 
-from sklearn.preprocessing import MinMaxScaler
-from utils import *
+from sklearn.model_selection import KFold, train_test_split
+from torch.utils.data import DataLoader
 from torch_geometric.data import Batch
-import matplotlib.pyplot as plt
-from collections import Counter
-from itertools import product
-from collections import defaultdict
-from utils.utils import Seed_everything
-from utils.utils import get_important_sites, letter_to_num, get_gly_sites
-from models.feature_extractor.sequence_model import get_esm_2
-# 尺度缩放函数
+
+from utils.utils import get_important_sites, get_seq_len, letter_to_num, get_gly_sites
+
 def custom_mean(x):
     return np.mean(x)
 
@@ -42,23 +30,15 @@ def custom_min(x):
     return np.min(x)
 
 def get_file_by_subtype(subtype, data_dir, time_range):
-    filenames = {
-        'H3N2_full': (["H3_demo_HA.csv"], ["H3_demo_HI.csv"]),
-        'H5N1_full':   (["H5_NHT_HA.csv"], ["H5_NHT_HI.csv"]),
-        'H3N2_68-03': (["H3_demo_HA.csv"], ["H3_demo_HI.csv"]),
-        'H3N2_03-24': (["H3_demo_HA.csv"], ["H3_demo_HI.csv"]),
-    }
-    subtype = f'{subtype}_{time_range}'
-    ha_files, hi_files = filenames.get(subtype, ([], []))
-    return ([os.path.join(data_dir, "dataset", 'NAD', f) for f in ha_files],
-            [os.path.join(data_dir, "dataset", 'NAD', f) for f in hi_files])
+    # Users may point to their local, license-compliant dataset without editing code.
+    dataset = os.environ.get('VIR3D_DATASET_DIR', os.path.join(data_dir, 'demo'))
+    return ([os.path.join(dataset, 'H3N2_full_NHT_HA_filtered_trim20_4.csv')],
+            [os.path.join(dataset, 'H3N2_full_NHT_HI_filtered.csv')])
 
 def load_data(args, get_all_info = False, get_raw_name = False, normalization = True, filter_by_loc = None, filter_by_year_gap = None):
     subtype = args.experiment['subtype']
     time_range = args.data['h3n2_time_range']
-    HA_files = [args.experiment['HA_path']]
-    HI_files = [args.experiment['HI_path']]
-
+    
     # 获取或设置默认的缩放参数
     custom_mean = args.training['optimizer']['custom_mean']
     custom_std = args.training['optimizer']['custom_std']
@@ -66,12 +46,9 @@ def load_data(args, get_all_info = False, get_raw_name = False, normalization = 
     # load files
     current_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(current_dir, "raw")
-    if HA_files[0] is None or HI_files[0] is None:
-        print('use demo files')
-        HA_files, HI_files = get_file_by_subtype(subtype, data_dir, time_range)
+    HA_files, HI_files = get_file_by_subtype(subtype, data_dir, time_range)
     HA_all = [pd.read_csv(f) for f in HA_files]
     HI_all = [pd.read_csv(f) for f in HI_files]
-    
     bad_char_re = re.compile('[BJZX]') # fuzzy amino acid
     clean = lambda s: re.sub(r"[>/]", "", str(s))
     
@@ -86,7 +63,7 @@ def load_data(args, get_all_info = False, get_raw_name = False, normalization = 
             row.index: {
                 'seq': row.seq,
                 'year': row.year,
-                'location': row.location,
+                'location': None if pd.isna(row.location) else row.location,
                 'clean_name': clean(row.name),
                 'name': row.name
             }
@@ -100,7 +77,6 @@ def load_data(args, get_all_info = False, get_raw_name = False, normalization = 
                 sr_data = HA_dict[sr_index]
                 ID_seq_dict.setdefault(at_data['clean_name'], at_data['seq'])
                 ID_seq_dict.setdefault(sr_data['clean_name'], sr_data['seq'])
-
                 
                 if filter_by_year_gap is not None:
                     if not (abs(at_data['year'] - sr_data['year']) <= filter_by_year_gap and (at_data['year'] >= sr_data['year'])):
@@ -143,30 +119,45 @@ def load_data(args, get_all_info = False, get_raw_name = False, normalization = 
         list(at_year), list(sr_year)
     )
 
-def load_feature(subtype, name_seq, Xs, seq_features, gly_sites = {}, seq_encode_methods = None):
-    # load X and protTrans and seq feature
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    structure_fea_folder = os.path.join(current_dir, 'features', 'Structures', subtype)
+def load_feature(subtype, name_seq, Xs, seq_features, gly_sites=None):
+    """Load locally predicted ESMFold features, sharing files for identical sequences."""
+    from hashlib import sha256
 
-    for virus_name in name_seq.keys():
-        X = torch.load(f'{structure_fea_folder}/{virus_name}.tensor')
-        seq_feature = torch.tensor([letter_to_num[aa] for aa in name_seq[virus_name]], dtype=torch.long)
-        
-        # gap位置置全0
-        # 获取 gap 掩码 (bool 类型)
-        gap_mask = seq_feature == letter_to_num['-']
-        non_gap_indices = torch.where(~gap_mask)[0]
-        X_filled = torch.zeros((len(seq_feature), 5, 3), dtype=X.dtype, device=X.device)
-        X_filled[non_gap_indices] = X
-
-        Xs[virus_name] = X_filled
+    structure_dir = os.environ.get(
+        'VIR3D_STRUCTURE_DIR',
+        os.path.join(os.path.dirname(__file__), 'features', 'Structures', 'H3'),
+    )
+    gly_sites = {} if gly_sites is None else gly_sites
+    structures = {}
+    missing = []
+    for virus_name, aligned_sequence in name_seq.items():
+        sequence = str(aligned_sequence).strip().upper()
+        ungapped = sequence.replace('-', '')
+        sequence_id = sha256(ungapped.encode('utf-8')).hexdigest()
+        tensor_path = os.path.join(structure_dir, f'{sequence_id}.tensor')
+        if not os.path.isfile(tensor_path):
+            missing.append((virus_name, tensor_path))
+            continue
+        if sequence_id not in structures:
+            coords = torch.load(tensor_path, map_location='cpu')
+            if not isinstance(coords, torch.Tensor) or coords.ndim != 3 or coords.shape[1:] != (5, 3):
+                raise ValueError(f'Unexpected ESMFold tensor for {virus_name}: {getattr(coords, "shape", None)}')
+            if coords.shape[0] != len(ungapped):
+                raise ValueError(f'Sequence/structure length mismatch for {virus_name}: {len(ungapped)} vs {len(coords)}')
+            structures[sequence_id] = coords
+        seq_feature = torch.tensor([letter_to_num[aa] for aa in sequence], dtype=torch.long)
+        aligned_coords = torch.zeros((len(sequence), 5, 3), dtype=structures[sequence_id].dtype)
+        aligned_coords[seq_feature != letter_to_num['-']] = structures[sequence_id]
+        Xs[virus_name] = aligned_coords
         seq_features[virus_name] = seq_feature
         gly_sites[virus_name] = get_gly_sites(seq_feature)
-    
+    if missing:
+        examples = '\n'.join(f'  {name}: {path}' for name, path in missing[:10])
+        raise FileNotFoundError(f'Missing {len(missing)} predicted structure tensors. Run `python -m data.generate_features` first.\n{examples}')
+    print(f'结构特征加载: 病毒数={len(name_seq)}, 唯一序列数={len(structures)}, 缺失=0')
     return Xs, seq_features, gly_sites
 
-# 加载交叉验证数据
-def get_cv_dataloader(args, cv_ha_coverage_ratio = 1, cv_instance_ratio = 1, seq_encode_methods = None):
+def get_cv_dataloader(args):
     # 加载并统计数据
     subtype = args.experiment['subtype']
     at_seq, sr_seq, at_name, sr_name, name_seq, label, distance, at_year, sr_year = load_data(args)
@@ -174,10 +165,7 @@ def get_cv_dataloader(args, cv_ha_coverage_ratio = 1, cv_instance_ratio = 1, seq
     print(f"正样本个数:{np.sum(distance_np >= 2.0)}；负样本个数:{np.sum(distance_np < 2.0)}")
 
     # load X and seq feature
-    if seq_encode_methods is None:
-        Xs, seq_features, gly_sites = load_feature(subtype, name_seq, {}, {})
-    else:
-        aa_features, seq_features, gly_sites = load_feature(subtype, name_seq, {}, {}, seq_encode_methods=seq_encode_methods)
+    Xs, seq_features, gly_sites = load_feature(subtype, name_seq, {}, {})
 
     batch_size = args.training['batch_size']['cross_val']
     cv_num = args.validation['cvs']
@@ -188,235 +176,298 @@ def get_cv_dataloader(args, cv_ha_coverage_ratio = 1, cv_instance_ratio = 1, seq
     train_loader_list = [[] for _ in range(cv_num)]
     val_loader_list = [[] for _ in range(cv_num)]
     test_loader_list = [[] for _ in range(cv_num)]
+    unique_antigens = np.array(list(dict.fromkeys(at_name)))
+    at_name_array = np.asarray(at_name)
 
     for cv in range(0, cv_num):
         kf = KFold(n_splits=fold_num, random_state=cv, shuffle=True)
-        for fold, (train_val_idx, test_idx) in enumerate(kf.split(range(len(distance)))):
-            train_idx, val_idx, _, _ = train_test_split(train_val_idx, train_val_idx, test_size=1/(fold_num - 1), random_state=cv)
+        test_counts = np.zeros(len(at_name), dtype=int)
+        for fold, (train_val_ids, test_ids) in enumerate(kf.split(unique_antigens)):
+            train_ids, val_ids = train_test_split(
+                unique_antigens[train_val_ids], test_size=1/(fold_num - 1), random_state=cv
+            )
+            train_idx = np.flatnonzero(np.isin(at_name_array, train_ids))
+            val_idx = np.flatnonzero(np.isin(at_name_array, val_ids))
+            test_idx = np.flatnonzero(np.isin(at_name_array, unique_antigens[test_ids]))
+            test_counts[test_idx] += 1
+            train_antigens, val_antigens, test_antigens = map(
+                set, (at_name_array[train_idx], at_name_array[val_idx], at_name_array[test_idx])
+            )
+            assert train_antigens.isdisjoint(test_antigens)
+            assert train_antigens.isdisjoint(val_antigens)
+            assert val_antigens.isdisjoint(test_antigens)
+            assert len(train_idx) + len(val_idx) + len(test_idx) == len(at_name)
             train_at_name = [at_name[i] for i in train_idx]
             train_sr_name = [sr_name[i] for i in train_idx]
             train_label = [distance[i] for i in train_idx]
+
+            for split_name, indices in (("train", train_idx), ("val", val_idx), ("test", test_idx)):
+                positives = sum(label[i] == 1 for i in indices)
+                negatives = sum(label[i] == 0 for i in indices)
+                other = len(indices) - positives - negatives
+                total = len(indices)
+                print(f"CV {cv + 1} fold {fold + 1} {split_name}: "
+                      f"Antigen={len(set(at_name_array[indices]))}, 配对={len(indices)}, "
+                      f"正={positives}/{total} ({positives / total if total else 0:.2%}), "
+                      f"负={negatives}/{total} ({negatives / total if total else 0:.2%}), 其他标签={other}")
+            actual_train_antigens = set(train_at_name)
+            reference_overlap = len(test_antigens & set(train_sr_name))
+            train_sequences = {name_seq[name] for name in actual_train_antigens if name in name_seq}
+            sequence_overlap = sum(name in name_seq and name_seq[name] in train_sequences for name in test_antigens)
+            print(f"CV {cv + 1} fold {fold + 1}: 测试 Antigen 出现在训练参考病毒中="
+                  f"{reference_overlap}/{len(test_antigens)} ({reference_overlap / len(test_antigens):.2%}); "
+                  f"与训练 Antigen 的 seq 字段完全相同="
+                  f"{sequence_overlap}/{len(test_antigens)} ({sequence_overlap / len(test_antigens):.2%}) "
+                  f"（seq 字段未单独标注 HA1）")
+
+            # if cv_ha_coverage_ratio == 1 and cv_instance_ratio == 1:
+            #     print("正常划分数据")
+            # else:
+            #     print("鲁棒性实验，划分数据")
+            #     train_at_name, val_at_name, train_sr_name, val_sr_name, train_label, val_label = train_test_split(train_val_at_name, train_val_sr_name, train_val_label, test_size=1/(fold_num - 1), random_state=cv)
             
-            if seq_encode_methods is None:
-                train_dataset = ProteinGraphDataset(train_at_name, train_sr_name, name_seq, train_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
-            train_dataloader = DataLoader(train_dataset, batch_size = batch_size, shuffle=False, drop_last=False, prefetch_factor=2, collate_fn=collate_fn, pin_memory=True, num_workers=args.system['num_workers'])
+            train_dataset = ProteinGraphDataset(train_at_name, train_sr_name, name_seq, train_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
+            worker_count = args.system['num_workers']
+            loader_options = dict(batch_size=batch_size, shuffle=False, drop_last=False,
+                                  collate_fn=collate_fn, pin_memory=True, num_workers=worker_count)
+            if worker_count > 0:
+                loader_options['prefetch_factor'] = 2
+            train_dataloader = DataLoader(train_dataset, **loader_options)
             train_loader_list[cv].append(train_dataloader)
             
             val_at_name = [at_name[i] for i in val_idx]
             val_sr_name = [sr_name[i] for i in val_idx]
             val_label = [distance[i] for i in val_idx]
-            if seq_encode_methods is None:
-                val_dataset = ProteinGraphDataset(val_at_name, val_sr_name, name_seq, val_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
-            val_dataloader = DataLoader(val_dataset, batch_size = batch_size, shuffle=False, drop_last=False, prefetch_factor=2, collate_fn=collate_fn, pin_memory=True, num_workers=args.system['num_workers'])
+            val_dataset = ProteinGraphDataset(val_at_name, val_sr_name, name_seq, val_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
+            val_dataloader = DataLoader(val_dataset, **loader_options)
             val_loader_list[cv].append(val_dataloader)
 
             test_at_name = [at_name[i] for i in test_idx]
             test_sr_name = [sr_name[i] for i in test_idx]
             test_label = [distance[i] for i in test_idx]
-            if seq_encode_methods is None:
-                test_dataset = ProteinGraphDataset(test_at_name, test_sr_name, name_seq, test_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
-            test_dataloader = DataLoader(test_dataset, batch_size = batch_size, shuffle=False, drop_last=False, prefetch_factor=2, collate_fn=collate_fn, pin_memory=True, num_workers=args.system['num_workers'])
+            test_dataset = ProteinGraphDataset(test_at_name, test_sr_name, name_seq, test_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
+            test_dataloader = DataLoader(test_dataset, **loader_options)
             test_loader_list[cv].append(test_dataloader)
+        assert np.all(test_counts == 1), "每次交叉验证的每条 HI 记录必须恰好测试一次"
             
     return train_loader_list, val_loader_list, test_loader_list
 
-# 加载回顾性测试数据
-def get_backtest_dataloader(args, backtest_ha_coverage_ratio = 1, backtest_instance_ratio = 1):
+def load_backtest_dates(at_name, sr_name):
+    """从 FASTA 精确关联 metadata，再按 match.py 的病毒三元组关联 HA。"""
+    from data.match import ReTool
+
+    folder = os.environ.get('VIR3D_DATASET_DIR', os.path.join(os.path.dirname(__file__), 'raw', 'demo'))
+    fasta_path = os.path.join(folder, 'all_years_filtered_trim20_4.fasta')
+    print(f'日期匹配 FASTA: {fasta_path}')
+    fasta_counts = Counter()
+    with open(fasta_path, encoding='utf-8-sig') as f:
+        for line in f:
+            if line.startswith('>'):
+                fasta_counts[line[1:].strip()] += 1
+    metadata_path = os.path.join(folder, 'metadata-full.csv')
+    with open(metadata_path, encoding='utf-8-sig', newline='') as f:
+        metadata = list(csv.DictReader(f))
+    header_counts = Counter(row['header'] for row in metadata)
+    print(f'FASTA header 总数={sum(fasta_counts.values())}, 重复 header 数={sum(n > 1 for n in fasta_counts.values())}; '
+          f'metadata 记录数={len(metadata)}, 重复 header 数={sum(n > 1 for n in header_counts.values())}')
+    parser = ReTool()
+    def virus_key(name):
+        return tuple(parser.get_virus_info(name, i) for i in (1, 2, 3))
+
+    candidates = defaultdict(list)
+    metadata_counts = Counter()
+    for row in metadata:
+        header = row['header']
+        if header not in fasta_counts:
+            metadata_counts['FASTA缺失'] += 1
+            continue
+        parts = header.split('|')
+        virus = parts[1] if len(parts) > 1 and parts[0].startswith('EPI_ISL_') else parts[0]
+        try:
+            key = virus_key(virus)
+        except Exception:
+            metadata_counts['病毒名称无法解析'] += 1
+            continue
+        value = row['Collection_Date'].strip()
+        if not value:
+            parsed, status = None, '日期缺失'
+        elif re.fullmatch(r'\d{4}-\d{2}', value):
+            try:
+                parsed, status = date.fromisoformat(value + '-01'), '年月日期按当月1日'
+            except ValueError:
+                parsed, status = None, '日期格式异常'
+        elif not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+            parsed, status = None, '日期格式异常'
+        else:
+            try:
+                parsed, status = date.fromisoformat(value), '完整日期'
+            except ValueError:
+                parsed, status = None, '日期格式异常'
+        candidates[key].append((parsed, status, virus, value))
+        metadata_counts[status] += 1
+    for status in ('完整日期', '年月日期按当月1日', '日期缺失', '日期格式异常', '病毒名称无法解析', 'FASTA缺失'):
+        print(f'metadata {status}: {metadata_counts[status]}')
+
+    ha = pd.read_csv(os.path.join(folder, 'H3N2_full_NHT_HA_filtered_trim20_4.csv'))
+    required = set(at_name) | set(sr_name)
+    dates, problems, multi = {}, defaultdict(list), []
+    for row in ha.itertuples(index=False):
+        clean_name = re.sub(r'[>/]', '', str(row.name))
+        if clean_name not in required:
+            continue
+        if int(row.year) < 2011:
+            continue
+        try:
+            key = virus_key(row.name)
+        except Exception:
+            problems['HA名称无法解析'].append(row.name)
+            continue
+        matches = candidates.get(key, [])
+        if not matches:
+            problems['未匹配'].append(row.name)
+            continue
+        if len(matches) > 1:
+            multi.append((row.name, len(matches)))
+        valid_matches = [match for match in matches if match[0] is not None]
+        if not valid_matches:
+            for status in set(match[1] for match in matches):
+                problems[status].append((row.name, [(m[2], m[3]) for m in matches[:3]]))
+            continue
+        # For 1:n metadata matches, use the earliest valid collection date.
+        earliest = min(match[0] for match in valid_matches)
+        if clean_name in dates and dates[clean_name] != earliest:
+            raise ValueError(f'清理后病毒名冲突: {clean_name}')
+        dates[clean_name] = earliest
+    missing_ha = required - set(dates) - {re.sub(r'[>/]', '', str(row.name)) for row in ha.itertuples(index=False)}
+    if missing_ha:
+        problems['HA记录缺失'].extend(sorted(missing_ha))
+    years = {re.sub(r'[>/]', '', str(row.name)): int(row.year) for row in ha.itertuples(index=False)
+             if re.sub(r'[>/]', '', str(row.name)) in required}
+    missing_recent = [name for name in required if years.get(name, 2011) >= 2011 and name not in dates]
+    missing_historical = [name for name in required if years.get(name, 2011) < 2011 and name not in dates]
+    print(f'日期匹配: 病毒总数={len(required)}, 有年月日={len(dates)}, '
+          f'2011年及以后缺少日期={len(missing_recent)}, 2011年前无需日期={len(missing_historical)}, '
+          f'一对多={len(multi)}; 一对多示例={multi[:5]}')
+    for reason in ('未匹配', 'HA名称无法解析', 'HA记录缺失', '日期缺失', '日期格式异常'):
+        examples = problems[reason]
+        print(f'  {reason}: {len(examples)}, 示例={examples[:5]}')
+    return dates
+
+def build_backtest_season_splits(at_name, sr_name, raw_labels, dates, end_year, at_year, sr_year):
+    """记录索引基于 load_data 返回的配对顺序，不按病毒或结构合并。"""
+    splits = []
+    unavailable = sum((a not in dates and ay >= 2011) or (s not in dates and sy >= 2011)
+                      for a, s, ay, sy in zip(at_name, sr_name, at_year, sr_year))
+    print(f'因2011年及以后病毒日期不可用而排除的 HI 配对数={unavailable}/{len(at_name)}')
+    def before_start(name, year, start):
+        return year < 2011 or (name in dates and dates[name] < start)
+
+    for year in range(2012, end_year + 1):
+        for hemisphere in ('NH', 'SH'):
+            start = date(year - 1, 9, 1) if hemisphere == 'NH' else date(year, 2, 1)
+            end = date(year, 2, 1) if hemisphere == 'NH' else date(year, 9, 1)
+            history, test = [], []
+            for i, (a, s) in enumerate(zip(at_name, sr_name)):
+                ad, sd = dates.get(a), dates.get(s)
+                ay, sy = at_year[i], sr_year[i]
+                if (ad is None and ay >= 2011) or (sd is None and sy >= 2011):
+                    continue
+                antigen_before = before_start(a, ay, start)
+                serum_before = before_start(s, sy, start)
+                if antigen_before and serum_before:
+                    history.append(i)
+                elif ay >= 2011 and ad is not None and start <= ad < end and serum_before:
+                    test.append(i)
+            train, val = train_test_split(history, test_size=0.2, random_state=42) if len(history) >= 2 else ([], [])
+            assert set(train).isdisjoint(val) and set(train).isdisjoint(test) and set(val).isdisjoint(test)
+            assert all(before_start(at_name[i], at_year[i], start) and before_start(sr_name[i], sr_year[i], start)
+                       for i in list(train) + list(val))
+            assert all(at_year[i] >= 2011 and start <= dates[at_name[i]] < end and
+                       before_start(sr_name[i], sr_year[i], start) for i in test)
+            reason = None if len(history) >= 2 and test else (f'历史配对不足2条（{len(history)}条）' if len(history) < 2 else '无符合条件的测试配对')
+            window = {'label': f'{year}_{hemisphere}', 'start': start.isoformat(), 'end_exclusive': end.isoformat(),
+                      'train': list(train), 'val': list(val), 'test': test, 'skip_reason': reason}
+            print(f"季节 {window['label']} [{start}, {end}):" + (f' 跳过: {reason}' if reason else ''))
+            for split_name in ('train', 'val', 'test'):
+                indices = window[split_name]
+                positive = sum(raw_labels[i] == 1 for i in indices)
+                negative = sum(raw_labels[i] == 0 for i in indices)
+                n = len(indices)
+                print(f'  {split_name}: 配对={n}, Antigen={len({at_name[i] for i in indices})}, '
+                      f'正={positive}/{n} ({positive / n if n else 0:.2%}), '
+                      f'负={negative}/{n} ({negative / n if n else 0:.2%}), 其他={n-positive-negative}')
+            splits.append(window)
+    return splits
+
+def get_backtest_dataloader(args):
     subtype = args.experiment['subtype']
     at_seq, sr_seq, at_name, sr_name, name_seq, label, distance, at_year, sr_year = load_data(args)
     distance_np = np.array(distance)
     print(f"正样本个数:{np.sum(distance_np >= 2.0)}；负样本个数:{np.sum(distance_np < 2.0)}")
 
-    # load X and protTrans and seq feature
-    Xs, seq_features, gly_sites = load_feature(subtype, name_seq, {}, {})
-    # 加载回顾性测试数据
-    backtest_train_loader_list, backtest_val_loader_list, backtest_test_loader_list, test_year_list = load_backtest_data(at_name, sr_name, distance, name_seq, at_year, sr_year, Xs, seq_features, gly_sites, subtype, radius = args.model['radius'], batch_size = args.training['batch_size']['backtest'], train_year_num = args.validation['backtest_window']['train'], val_year_num = args.validation['backtest_window']['val'], test_year_num = args.validation['backtest_window']['test'], backtest_ha_coverage_ratio = backtest_ha_coverage_ratio, backtest_instance_ratio = backtest_instance_ratio)
-    # 绘制回顾性测试统计图
-    test_years = plot_backtest_sample_distribution(at_year, sr_year, backtest_train_loader_list, backtest_val_loader_list, backtest_test_loader_list, subtype, train_year_num = args.validation['backtest_window']['train'], val_year_num = args.validation['backtest_window']['val'], test_year_num = args.validation['backtest_window']['test'], time_range = args.data['h3n2_time_range'])
-    return backtest_train_loader_list, backtest_val_loader_list, backtest_test_loader_list, test_year_list
-
-# 
-def load_backtest_data(at_name, sr_name, label, name_seq, at_year, sr_year, Xs, seq_features, gly_sites, subtype, radius, batch_size = 16, train_year_num = 24, val_year_num = 2, test_year_num = 2, backtest_ha_coverage_ratio = 1, backtest_instance_ratio = 1):   
-    year_list = sorted(list(set(at_year)))
-    print("year_list:", year_list)
-    cv_num = len(year_list) - train_year_num - test_year_num + 1
-    train_loader_list = []
-    val_loader_list = []
-    test_loader_list = []
-
-    for cv in range(cv_num):
-        # train_year_list = year_list[cv:cv+train_year_num]
-        # 累积过去所有的年份用于训练
-        train_year_list = year_list[0:cv + train_year_num]
-        # val_year_list = year_list[cv+train_year_num:cv+train_year_num+val_year_num]
-        test_year_list = year_list[cv+train_year_num:cv+train_year_num+test_year_num]
-        test_start_year = year_list[cv + train_year_num]
-
-        train_idx = [idx for idx, year in enumerate(at_year) if year in train_year_list and sr_year[idx] < test_start_year]
-        # if subtype == 'H5N1':
-        #     val_idx = train_idx
-        # else:
-        if len(train_idx) <= 1:
-            print('训练集样本数不超过1')
-            val_idx = train_idx
-        else:
-            train_idx, val_idx = train_test_split(train_idx, test_size=0.2, random_state=42)
-        # val_idx = [idx for idx, year in enumerate(pair_year_large) if year in val_year_list]
-        test_idx = [idx for idx, year in enumerate(at_year) if year in test_year_list and sr_year[idx] < test_start_year]
-
-        train_at_name = [at_name[i] for i in train_idx]
-        train_sr_name = [sr_name[i] for i in train_idx]
-        train_label = [label[i] for i in train_idx]
-
-
-        train_dataset = ProteinGraphDataset(train_at_name, train_sr_name, name_seq, train_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
-        train_dataloader = DataLoader(train_dataset, batch_size = batch_size, shuffle=False, drop_last=False, prefetch_factor=2, collate_fn=collate_fn, num_workers=8)
-        train_loader_list.append(train_dataloader)
-
-        val_at_name = [at_name[i] for i in val_idx]
-        val_sr_name = [sr_name[i] for i in val_idx]
-        val_label = [label[i] for i in val_idx]
-        val_dataset = ProteinGraphDataset(val_at_name, val_sr_name, name_seq, val_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
-        val_dataloader = DataLoader(val_dataset, batch_size = batch_size, shuffle=False, drop_last=False, prefetch_factor=2, collate_fn=collate_fn, num_workers=8)
-        val_loader_list.append(val_dataloader)
-
-        test_at_name = [at_name[i] for i in test_idx]
-        test_sr_name = [sr_name[i] for i in test_idx]
-        test_label = [label[i] for i in test_idx]
-        test_dataset = ProteinGraphDataset(test_at_name, test_sr_name, name_seq, test_label, Xs, seq_features, gly_sites, get_important_sites(subtype), radius=radius)
-        test_dataloader = DataLoader(test_dataset, batch_size = batch_size, shuffle=False, drop_last=False, prefetch_factor=2, collate_fn=collate_fn, num_workers=8)
-        test_loader_list.append(test_dataloader)
-        # print(f"训练集+验证集大小{len(train_at_name)+len(val_at_name)}, 测试集大小{len(test_at_name)}")
-    return train_loader_list, val_loader_list, test_loader_list, year_list[train_year_num:]
-
-def plot_backtest_sample_distribution(at_year, sr_year, train_loader_list, val_loader_list, test_loader_list, subtype, train_year_num = 24, val_year_num = 2, test_year_num = 2, time_range = 'full'):
-    year_list = sorted(list(set(at_year)))
-    cv_num = len(year_list) - train_year_num - test_year_num + 1
-
-    test_years = []
-    test_sizes = []
-    train_sizes = []
-    train_and_val_sizes = []
-    train_distances = [[] for i in range(cv_num)]
-    test_distances = [[] for i in range(cv_num)]
-
-    for cv in range(cv_num):
-        # 获取测试年份（从 year_list 中推算）
-        test_year = year_list[cv + train_year_num]
-        if test_year != test_year + test_year_num - 1:
-            test_year_str = "-".join([str(test_year), str(test_year + test_year_num - 1)])  # 两个年份拼接作为标签
-        else:
-            test_year_str = str(test_year)  # 
-        test_years.append(test_year_str)
-
-        # 获得各个数据集的大小
-        test_loader = test_loader_list[cv]
-        test_size = sum([len(y) for _, _, y in test_loader])
-        test_sizes.append(test_size)
-
-        train_loader = train_loader_list[cv]
-        train_size = sum([len(y) for _, _, y in train_loader])
-        val_size = sum([len(y) for _, _, y in val_loader_list[cv]])
-        train_sizes.append(train_size)
-        if train_size <= 1:
-            train_and_val_sizes.append(train_size)
-        else:
-            train_and_val_sizes.append(train_size + val_size)
-
-        # 计算训练集、验证集和测试集中的距离
-        for _, _, distance in train_loader:
-            train_distances[cv].append(distance.cpu().numpy())
-        for _, _, distance in val_loader_list[cv]:
-            train_distances[cv].append(distance.cpu().numpy())
-        for _, _, distance in test_loader:
-            test_distances[cv].append(distance.cpu().numpy())
-
-    train_distances = [np.concatenate(dist) for dist in train_distances if len(dist)>0]
-    test_distances = [np.concatenate(dist) for dist in test_distances if len(dist)>0]
-
-    # 1.绘制数据量统计图
-    plt.rcParams['font.family'] = 'Times New Roman'
-    plt.rcParams['mathtext.fontset'] = 'stix' 
     if subtype == 'H3N2':
-        plt.figure(figsize=(30, 17))
-    else:
-        plt.figure(figsize=(16, 16.5))
-    # 绘制训练集样本数图
-    plt.subplot(2, 1, 1)
-    plt.title("Train", fontsize = 35)
-    bars = plt.bar(test_years, train_and_val_sizes, color='#A6C3DD')
-    plt.margins(x=0.01) # 两边的边缘margin
-    # plt.title("Training and Validation Set Sample Size per Test Year")
-    # plt.xlabel("Test Years")
-    plt.ylabel("Number of Samples", fontsize = 30)
-    # plt.xticks(rotation=90)
-    plt.xticks([])
-    plt.yticks(fontsize=30)
-    for bar, size in zip(bars, train_and_val_sizes):
-        plt.text(bar.get_x() + bar.get_width() / 2, bar.get_height(), str(size), 
-                 ha='center', va='bottom', fontsize=24)
+        dates = load_backtest_dates(at_name, sr_name)
+        missing = sorted({name for names, years in ((at_name, at_year), (sr_name, sr_year))
+                          for name, year in zip(names, years) if year >= 2011 and name not in dates})
+        if missing:
+            save_folder = os.path.join(os.path.dirname(__file__), '..', 'outputs', 'backtest_splits')
+            if args.experiment.get('output_tag'):
+                save_folder = os.path.join(save_folder, args.experiment['output_tag'])
+            os.makedirs(save_folder, exist_ok=True)
+            split_path = os.path.join(save_folder, f'H3N2_{args.data["h3n2_time_range"]}_seasons.json')
+            with open(split_path, 'w', encoding='utf-8') as f:
+                json.dump({'status': 'invalid_missing_dates', 'missing_virus_names': missing,
+                           'windows': []}, f, ensure_ascii=False)
+            raise ValueError(f'2011年及以后病毒缺少有效采样日期，无法严格划分回顾性测试: {missing}')
+        splits = build_backtest_season_splits(at_name, sr_name, label, dates, int(max(at_year)), at_year, sr_year)
+        # 保存所有窗口，包括无法执行的窗口；索引对应 load_data 的配对顺序。
+        import hashlib
+        pairs = list(zip(at_name, sr_name, label, distance))
+        digest = hashlib.sha256(json.dumps(pairs, ensure_ascii=False).encode('utf-8')).hexdigest()
+        save_folder = os.path.join(os.path.dirname(__file__), '..', 'outputs', 'backtest_splits')
+        if args.experiment.get('output_tag'):
+            save_folder = os.path.join(save_folder, args.experiment['output_tag'])
+        os.makedirs(save_folder, exist_ok=True)
+        split_path = os.path.join(save_folder, f'H3N2_{args.data["h3n2_time_range"]}_seasons.json')
+        with open(split_path, 'w', encoding='utf-8') as f:
+            json.dump({'pair_index_basis': 'load_data output order', 'pair_count': len(pairs),
+                       'pair_sha256': digest, 'validation_test_size': 0.2, 'random_state': 42,
+                       'windows': splits}, f, ensure_ascii=False)
+        print(f'季节窗口及配对索引已保存: {split_path}')
+        runnable = [window for window in splits if window['skip_reason'] is None]
+        if not runnable:
+            raise ValueError('2012 至最新年份没有可执行的季节窗口；请检查日期匹配统计')
+        needed = {name for window in runnable for split in ('train', 'val', 'test')
+                  for i in window[split] for name in (at_name[i], sr_name[i])}
+        Xs, seq_features, gly_sites = load_feature(subtype, {name: name_seq[name] for name in needed}, {}, {})
+        train_loaders, val_loaders, test_loaders = [], [], []
+        for window in runnable:
+            for split, loaders in (('train', train_loaders), ('val', val_loaders), ('test', test_loaders)):
+                indices = window[split]
+                ats = [at_name[i] for i in indices]
+                srs = [sr_name[i] for i in indices]
+                values = [distance[i] for i in indices]
+                dataset = ProteinGraphDataset(ats, srs, name_seq, values, Xs, seq_features, gly_sites,
+                                              get_important_sites(subtype), radius=args.model['radius'])
+                worker_count = args.system['num_workers']
+                loader_options = dict(batch_size=args.training['batch_size']['backtest'], shuffle=False,
+                                      drop_last=False, collate_fn=collate_fn, num_workers=worker_count)
+                if worker_count > 0:
+                    loader_options['prefetch_factor'] = 2
+                loaders.append(DataLoader(dataset, **loader_options))
+        season_labels = [window['label'] for window in runnable]
+        return train_loaders, val_loaders, test_loaders, season_labels
+    raise ValueError(f'Seasonal retrospective testing in this release is H3N2-only; got subtype={subtype!r}.')
 
-    # 绘制测试集样本数图
-    plt.subplot(2, 1, 2)
-    plt.title("Test", fontsize = 35)
-    bars = plt.bar(test_years, test_sizes, color='#C9C9C9')
-    plt.margins(x=0.01) # 两边的边缘margin
-    # plt.title("Test Set Sample Size per Test Year")
-    # plt.xlabel("Test Years")
-    plt.ylabel("Number of Samples", fontsize = 30)
-    plt.xticks(rotation=90, fontsize=30)
-    plt.yticks(fontsize=30)
-    # 在柱子上加数值
-    for bar, size in zip(bars, test_sizes):
-        plt.text(bar.get_x() + bar.get_width() / 2, bar.get_height(), str(size), 
-                 ha='center', va='bottom', fontsize=24)
-
-    plt.tight_layout()
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    save_folder = os.path.join(current_dir, '..', 'outputs', 'imgs', 'backtest_data_statistic')
-    os.makedirs(save_folder, exist_ok=True)
-    plt.savefig(f"{save_folder}/{subtype}_{time_range}.png")
-    plt.savefig(f"{save_folder}/{subtype}_{time_range}.pdf")
-
-    # 2. 绘制箱线图：训练集和验证集
-    colors = [
-    'lightgreen', 'lightblue', 'lightcoral', 'lightpink', 'lightskyblue', 'lightyellow', 
-    'lightseagreen', 'lightsteelblue', 'lightgray', 'lightgoldenrodyellow', 'lightcyan', 
-    'lavender', 'beige', 'mistyrose', 'peachpuff', 'honeydew', 'snow', 'aliceblue', 
-    'lavenderblush', 'oldlace', 'wheat', 'floralwhite', 'seashell', 'ivory', 'cornsilk'
-    ]
-    plt.figure(figsize=(10, 6))
-    box = plt.boxplot(train_distances, positions=range(1, cv_num + 1), widths=0.6, vert=True, patch_artist=True)
-    for patch, color in zip(box['boxes'], colors):
-        patch.set_facecolor(color)
-    plt.title("Distribution of Distances for Training and Validation Set by Year")
-    plt.xlabel("Test Years")
-    plt.ylabel("Distance")
-    plt.xticks(range(1, cv_num + 1), test_years, rotation=90)
-    plt.tight_layout()
-    plt.savefig(f"{save_folder}/{subtype}_{time_range}_train_val_distance_distribution.png")
-
-    # 3. 绘制箱线图：测试集
-    plt.figure(figsize=(10, 6))
-    box = plt.boxplot(test_distances, positions=range(1, cv_num + 1), widths=0.6, vert=True, patch_artist=True)
-    for patch, color in zip(box['boxes'], colors):
-        patch.set_facecolor(color)
-    plt.title("Distribution of Distances for Test Set by Year")
-    plt.xlabel("Test Years")
-    plt.ylabel("Distance")
-    plt.xticks(range(1, cv_num + 1), test_years, rotation=90)
-    plt.tight_layout()
-    plt.savefig(f"{save_folder}/{subtype}_{time_range}_test_distance_distribution.png")
-    return test_years
-    
-# 合并固定重要位点和糖基化位点，如果点位重合，label按照糖基化位点的定
 def merge_sites_labels(gly_site, important_sites, important_labels):
     all_sites = np.concatenate([important_sites, gly_site])
     all_labels = np.concatenate([important_labels, np.ones_like(gly_site)])
-    sort_idx = np.argsort(all_sites)
+    sort_idx = np.argsort(all_sites, kind='stable')
     sorted_sites = all_sites[sort_idx]
     sorted_labels = all_labels[sort_idx]
     unique_sites, first_indices = np.unique(sorted_sites, return_index=True)
+    if not len(unique_sites):
+        return unique_sites, sorted_labels
     last_indices = np.empty_like(first_indices)
     last_indices[:-1] = first_indices[1:] - 1
     last_indices[-1] = len(sorted_sites) - 1
